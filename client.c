@@ -31,6 +31,10 @@
  * `ggnfs-sieve-client benchmark ...` is a separate subcommand: a fixed-work
  * speed test against the server's real job that screens a rented box (good vs.
  * oversubscribed/contended) in a couple of minutes. See run_benchmark().
+ *
+ * `ggnfs-sieve-client tune ...` runs cuda-sieve's bench/tune.sh on this card
+ * for the server's current job, with the bench flags a lease would use, so the
+ * entry it saves applies to every later lease. See run_tune().
  */
 #define _GNU_SOURCE             /* sched_setaffinity, cpu_set_t */
 #define _POSIX_C_SOURCE 200809L
@@ -46,7 +50,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <regex.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -113,10 +119,35 @@ static int shutdown_phase(void)
     return (int)g_shutdown;
 }
 
+/* Set by `benchmark` and `tune`, which hold no lease and stop on the FIRST
+ * Ctrl-C: the sieving client's "finishing active work / release leases"
+ * message would describe something that is not happening. */
+static volatile sig_atomic_t g_no_lease_run = 0;
+
 static void on_signal(int sig)
 {
     (void)sig;
-    if (g_shutdown == SHUTDOWN_RUNNING) {
+    /* benchmark / tune: nothing to drain or release. The one thing a first
+     * Ctrl-C still lets finish is a factor-base cache build, on purpose (see
+     * run_benchmark's phase 0): it persists and is reused, so throwing it
+     * away half-built costs the next run the whole build again. */
+    if (g_shutdown == SHUTDOWN_RUNNING && g_no_lease_run) {
+        static const char msg[] =
+            "\nclient: stopping (this run holds no lease). A factor-base build "
+            "in progress finishes first, so the next run can reuse it; Ctrl-C "
+            "again to abandon it.\n";
+        ssize_t ignored;
+        g_shutdown = SHUTDOWN_DRAINING;
+        ignored = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        (void)ignored;
+    } else if (g_shutdown == SHUTDOWN_DRAINING && g_no_lease_run) {
+        static const char msg[] =
+            "\nclient: cancelling now (this run holds no lease).\n";
+        ssize_t ignored;
+        g_shutdown = SHUTDOWN_CANCELLING;
+        ignored = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        (void)ignored;
+    } else if (g_shutdown == SHUTDOWN_RUNNING) {
         static const char msg[] =
             "\nclient: draining; finishing active work only. Press Ctrl-C again to release leases and exit.\n";
         ssize_t ignored;
@@ -721,7 +752,11 @@ static void usage(void)
         "\n"
         "  ggnfs-sieve-client benchmark --server-url=... --token=... --siever=...\n"
         "    ~1-minute-per-phase speed test against the real job (single-core vs all-core\n"
-        "    throughput, scaling, CPU steal) to screen a rented box. See `benchmark --help`.\n");
+        "    throughput, scaling, CPU steal) to screen a rented box. See `benchmark --help`.\n"
+        "\n"
+        "  ggnfs-sieve-client tune --server-url=... --token=... --cuda-bench=...\n"
+        "    run cuda-sieve's tune.sh on this card for the current job; bench applies the\n"
+        "    result to every later lease by itself. See `tune --help`.\n");
 }
 
 static int parse_config(int argc, char **argv, client_cfg_t *cfg)
@@ -3323,6 +3358,7 @@ static void bench_usage(void)
  * Returns 0 on success, -1 on connection/parse error, -2 if the server is too
  * old to expose job_sha256 (operator must rebuild + restart it). */
 static int bench_fetch_params(struct mg_mgr *mgr, const client_cfg_t *cfg,
+                              const char *who,
                               proto_lease_response_t *out,
                               int64_t *out_qmin, int64_t *out_qmax)
 {
@@ -3338,17 +3374,17 @@ static int bench_fetch_params(struct mg_mgr *mgr, const client_cfg_t *cfg,
     };
     int rc = http_request(mgr, &io, 30000, 1);
     if (rc != 0) {
-        fprintf(stderr, "benchmark: /stats connection failure\n");
+        fprintf(stderr, "%s: /stats connection failure\n", who);
         http_io_free(&io);
         return -1;
     }
     if (io.status == 401) {
-        fprintf(stderr, "benchmark: 401 unauthorized — token wrong?\n");
+        fprintf(stderr, "%s: 401 unauthorized — token wrong?\n", who);
         http_io_free(&io);
         return -1;
     }
     if (io.status != 200) {
-        fprintf(stderr, "benchmark: /stats returned HTTP %d\n", io.status);
+        fprintf(stderr, "%s: /stats returned HTTP %d\n", who, io.status);
         http_io_free(&io);
         return -1;
     }
@@ -3356,7 +3392,7 @@ static int bench_fetch_params(struct mg_mgr *mgr, const client_cfg_t *cfg,
     cJSON *root = cJSON_ParseWithLength((const char *)io.resp_body, io.resp_body_len);
     http_io_free(&io);
     if (!root) {
-        fprintf(stderr, "benchmark: could not parse /stats JSON\n");
+        fprintf(stderr, "%s: could not parse /stats JSON\n", who);
         return -1;
     }
 
@@ -3368,13 +3404,23 @@ static int bench_fetch_params(struct mg_mgr *mgr, const client_cfg_t *cfg,
     cJSON *j_siev = cJSON_GetObjectItemCaseSensitive(root, "siever");
     cJSON *j_wu   = cJSON_GetObjectItemCaseSensitive(root, "workunits");
 
-    if (!(j_sha && cJSON_IsString(j_sha) && j_sha->valuestring &&
-          strlen(j_sha->valuestring) == 64)) {
-        fprintf(stderr, "benchmark: /stats has no job_sha256 — this server predates "
+    if (!(j_sha && cJSON_IsString(j_sha) && j_sha->valuestring)) {
+        fprintf(stderr, "%s: /stats has no job_sha256 — this server predates "
                 "benchmark support.\n           Rebuild and restart the server "
-                "(it now publishes job_sha256 + siever_args in /stats).\n");
+                "(it now publishes job_sha256 + siever_args in /stats).\n", who);
         cJSON_Delete(root);
         return -2;
+    }
+    /* This is a second decode point for a field that becomes a PATH:
+     * ensure_file_cached joins it onto the cache dir and unlinks the result
+     * before downloading anything. proto_decode_lease_response refuses
+     * anything but 64 lowercase hex for exactly that reason; so must this,
+     * or "../../x" padded to 64 chars deletes a file of the server's choosing. */
+    if (!proto_is_sha256_hex(j_sha->valuestring)) {
+        fprintf(stderr, "%s: /stats job_sha256 is not 64 lowercase hex digits; "
+                "refusing it.\n", who);
+        cJSON_Delete(root);
+        return -1;
     }
     snprintf(out->file_sha256_hex, sizeof(out->file_sha256_hex), "%s", j_sha->valuestring);
     snprintf(out->file_url, sizeof(out->file_url), "/file/%s", out->file_sha256_hex);
@@ -3643,7 +3689,7 @@ static int run_benchmark(int argc, char **argv, client_cfg_t *cfg)
      * taken, so the work pool is untouched and the anchor q is deterministic. */
     proto_lease_response_t lease;
     int64_t qmin = 0, qmax = 0;
-    int pr = bench_fetch_params(&mgr, cfg, &lease, &qmin, &qmax);
+    int pr = bench_fetch_params(&mgr, cfg, "benchmark", &lease, &qmin, &qmax);
     if (pr != 0) {
         /* bench_fetch_params already explained the failure. */
         mg_mgr_free(&mgr);
@@ -4013,13 +4059,799 @@ static void preflight_resolve_siever(client_cfg_t *cfg)
     snprintf(cfg->siever_path, sizeof(cfg->siever_path), "%s", resolved);
 }
 
+/* ===================== tune ============================================= */
+/*
+ * `ggnfs-sieve-client tune` runs cuda-sieve's bench/tune.sh on THIS card for
+ * the coordinator's CURRENT job. tune.sh times bench's speed-only knobs (the
+ * fill grid, the small-sieve cuts, ...) and saves the winner to bench's
+ * saved-tuning file (~/.config/cuda-sieve/tuned.txt), which every later
+ * --pipeline run on this card at this logI applies by itself. So USING a tune
+ * needs nothing from the client. What this subcommand must get right is that
+ * tune.sh times exactly the bench command line a lease runs.
+ *
+ * Everything that shapes that line is resolved by the code the sieving path
+ * uses, in the same order: /stats for the job (no lease, like benchmark),
+ * scrub_lease_gpu_args, cuda_job_file, effective_gpu_args (so --gpu-args,
+ * meta.gpu_args and the derived rectangle win exactly as they do on a lease),
+ * and ensure_gpu_fb_cached for --fb1. A tune at the wrong geometry is not
+ * just wasted: bench keys an entry on card + logI and DECLINES it whole when
+ * J differs, so it would never apply. A tune without --fb1 when leases have
+ * one times arms that are mostly a factor-base build.
+ *
+ * Every flag on the line is in bench's plain base (TUNED_BASE_OK in cuda-sieve
+ * bench/tuned.c). One outside it, and tune.sh times everything, then refuses
+ * to save.
+ */
+
+/* tune.sh will not time a card that is in use, and one of its checks is a ps
+ * pattern for a running GPU client: TUNE_BUSY if set (empty skips it), else
+ * the BUSY_DEFAULT line in tune.sh. We read that line out of the script rather
+ * than keep a copy here, so the two cannot drift. A tune.sh from before
+ * cuda-sieve c2d8d9f had a default that also matched THIS process
+ * ("ggnfs-sieve-client tune ... --cuda-bench=") and refused every tune; run_tune
+ * tests the pattern against its own command line and says so up front. */
+#define TUNE_BUSY_RECHECK_S 3   /* tune.sh's busy_now: nvidia-smi lags an exit */
+
+/* tune.sh asks for one run to take 10-60 s: shorter is mostly startup, and it
+ * is rounds, not run length, that beat the noise. Pilots aim for the middle. */
+#define TUNE_RUN_TARGET_S   30.0
+#define TUNE_RUN_LO_S       15.0
+#define TUNE_RUN_HI_S       50.0
+#define TUNE_PILOTS_MAX     4
+#define TUNE_PILOT_CAP_S    900
+#define TUNE_PILOT_WIDTH    1000u   /* the GPU benchmark's default band */
+/* An idle card reads 0%; a desktop on it reads a few. Under WSL nvidia-smi
+ * cannot see Windows processes at all (cuda-sieve RUNBOOK, finding 137), so
+ * utilisation is the only sign that a Windows-side GPU client is running. */
+#define TUNE_BUSY_UTIL_PCT  20
+
+static void tune_usage(void)
+{
+    fprintf(stderr,
+        "usage: ggnfs-sieve-client tune \\\n"
+        "    --server-url=http://host:port  (required)\n"
+        "    --token=<bearer token>         (required)\n"
+        "    --cuda-bench=<path>            cuda-sieve bench binary (required)\n"
+        "    [--fbgen-gpu=<path>|--fb1=<path>]  factor-base cache, as for sieving;\n"
+        "                                   without one every timed run rebuilds it\n"
+        "    [--device=N]                   the card, as for sieving\n"
+        "    [--gpu-args=\"...\"]             geometry override, as for sieving\n"
+        "    [--tune-sh=<path>]             tune.sh to run (default: next to --cuda-bench)\n"
+        "    [--q=N]                        special-q to tune at (default: campaign q_min)\n"
+        "    [--qrange=W]                   q-width of each timed run (default: chosen by\n"
+        "                                   pilot runs so one run takes ~30 s)\n"
+        "    [--minutes=N]                  time budget for the whole command; tune.sh\n"
+        "                                   gets what the pilot runs leave (its -t)\n"
+        "    [--quick]                      skip stage 2 (tune.sh -q)\n"
+        "    [--rounds=N]                   rounds per stage (tune.sh -r; default 6)\n"
+        "    [--no-save]                    report only, write nothing (tune.sh -n)\n"
+        "    [--force]                      skip the utilisation and process-list\n"
+        "                                   checks, here and in tune.sh. A process\n"
+        "                                   nvidia-smi lists on a card still refuses.\n"
+        "    [--workdir=/tmp/ggnfs-client]\n"
+        "\n"
+        "  Runs cuda-sieve's tune.sh on this card for the coordinator's CURRENT job,\n"
+        "  with the bench flags a lease would use, so the saved result applies to\n"
+        "  every lease afterwards with no client change. Takes no lease and never\n"
+        "  submits. Stop this box's GPU client first: the card must be idle. A full\n"
+        "  tune is roughly 1-4 hours; --minutes or --quick shorten it.\n"
+        "\n"
+        "  Exit codes are tune.sh's: 0 done, 1 a run failed (or setup failed),\n"
+        "  2 refused to start, 3 the card got busy, 4 the --minutes budget ran out.\n");
+}
+
+/* Growable-free command builder: fixed buffer, sticky overflow flag, so a
+ * truncated command is an error rather than a different command. */
+typedef struct {
+    char  *buf;
+    size_t n, len;
+    int    over;
+} tune_cmd_t;
+
+static void tune_cat(tune_cmd_t *c, const char *fmt, ...)
+{
+    if (c->over) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(c->buf + c->len, c->n - c->len, fmt, ap);
+    va_end(ap);
+    if (w < 0 || (size_t)w >= c->n - c->len) { c->over = 1; return; }
+    c->len += (size_t)w;
+}
+
+/* One shell word, single-quoted. Every path here is local, but a workdir or
+ * checkout path with a space in it should not quietly split into two. */
+static void tune_word(tune_cmd_t *c, const char *s)
+{
+    tune_cat(c, " '");
+    for (const char *p = s; *p && !c->over; p++) {
+        if (*p == '\'') tune_cat(c, "'\\''");
+        else            tune_cat(c, "%c", *p);
+    }
+    tune_cat(c, "'");
+}
+
+/* What tune_card_busy found. Only TUNE_BUSY_PROC is one --force cannot skip:
+ * tune.sh refuses on it too, with no switch to turn that off. */
+enum { TUNE_IDLE = 0, TUNE_BUSY_PROC, TUNE_BUSY_UTIL, TUNE_BUSY_PS };
+
+/* One pass of the checks; see tune_card_busy. */
+static int tune_card_busy_once(const char *pattern, int check_util,
+                               char *why, size_t n)
+{
+    why[0] = '\0';
+    int kind = TUNE_IDLE;
+    char *line = NULL;
+    size_t cap = 0;
+
+    FILE *f = popen("nvidia-smi --query-compute-apps=pid "
+                    "--format=csv,noheader 2>/dev/null", "r");
+    if (f) {
+        while (!why[0] && getline(&line, &cap, f) > 0) {
+            line[strcspn(line, " \r\n")] = '\0';
+            if (line[0]) {
+                snprintf(why, n, "nvidia-smi lists process %s on a card", line);
+                kind = TUNE_BUSY_PROC;
+            }
+        }
+        pclose(f);
+    }
+
+    f = why[0] || !check_util
+            ? NULL
+            : popen("nvidia-smi --query-gpu=index,utilization.gpu "
+                    "--format=csv,noheader,nounits 2>/dev/null", "r");
+    if (f) {
+        while (!why[0] && getline(&line, &cap, f) > 0) {
+            int idx = -1, util = -1;
+            if (sscanf(line, "%d , %d", &idx, &util) == 2 &&
+                util >= TUNE_BUSY_UTIL_PCT) {
+                snprintf(why, n, "card %d is %d%% busy (under WSL a Windows "
+                         "program on the card shows up only this way)", idx, util);
+                kind = TUNE_BUSY_UTIL;
+            }
+        }
+        pclose(f);
+    }
+
+    regex_t re;
+    if (!why[0] && pattern && *pattern &&
+        regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) == 0) {
+        f = popen("ps -eo args 2>/dev/null", "r");
+        if (f) {
+            while (!why[0] && getline(&line, &cap, f) > 0) {
+                line[strcspn(line, "\r\n")] = '\0';
+                if (strstr(line, "grep")) continue;   /* as tune.sh does */
+                if (regexec(&re, line, 0, NULL, 0) == 0) {
+                    snprintf(why, n, "a GPU client is running: %.300s", line);
+                    kind = TUNE_BUSY_PS;
+                }
+            }
+            pclose(f);
+        }
+        regfree(&re);
+    }
+    free(line);
+    return kind;
+}
+
+/* tune.sh's start-up checks, plus utilisation, run BEFORE the pilots: a pilot
+ * timed on a shared card sizes the band for a speed the card does not have,
+ * and tune.sh would only find out after it. A hit is checked again a few
+ * seconds later, as tune.sh's busy_now does, because nvidia-smi can still list
+ * a process that has just exited -- which is exactly the moment after the
+ * operator stops the client to run this. `pattern` NULL or "" skips the ps
+ * check; `check_util` 0 skips utilisation (--force). Fills `why` and returns
+ * the TUNE_BUSY_* kind, or TUNE_IDLE. */
+static int tune_card_busy(const char *pattern, int check_util,
+                          char *why, size_t n)
+{
+    if (tune_card_busy_once(pattern, check_util, why, n) == TUNE_IDLE)
+        return TUNE_IDLE;
+    sleep(TUNE_BUSY_RECHECK_S);
+    return tune_card_busy_once(pattern, check_util, why, n);
+}
+
+/* tune.sh's default ps pattern (its BUSY_DEFAULT='...' line), read from the
+ * script so there is one copy of it. "" if there is no such line. */
+static void tune_sh_busy_default(const char *tune_sh, char *out, size_t n)
+{
+    static const char key[] = "BUSY_DEFAULT='";
+    out[0] = '\0';
+    FILE *f = fopen(tune_sh, "r");
+    if (!f) return;
+    char *line = NULL;
+    size_t cap = 0;
+    while (getline(&line, &cap, f) > 0) {
+        if (strncmp(line, key, sizeof(key) - 1) != 0) continue;
+        const char *v = line + sizeof(key) - 1;
+        const char *e = strchr(v, '\'');
+        if (e && (size_t)(e - v) < n) {
+            memcpy(out, v, (size_t)(e - v));
+            out[e - v] = '\0';
+        }
+        break;
+    }
+    free(line);
+    fclose(f);
+}
+
+/* Would `pattern` match this very process in `ps -eo args`? That is how ps
+ * prints it: argv joined by single spaces. 0 if it cannot tell. */
+static int tune_pattern_matches_self(const char *pattern)
+{
+    char self[4096];
+    FILE *f = fopen("/proc/self/cmdline", "r");
+    if (!f) return 0;
+    size_t k = fread(self, 1, sizeof(self) - 1, f);
+    fclose(f);
+    while (k > 0 && self[k - 1] == '\0') k--;
+    for (size_t i = 0; i < k; i++)
+        if (self[i] == '\0') self[i] = ' ';
+    self[k] = '\0';
+
+    regex_t re;
+    if (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) != 0) return 0;
+    int hit = regexec(&re, self, 0, NULL, 0) == 0;
+    regfree(&re);
+    return hit;
+}
+
+/* Does this bench read saved tuning? One that predates it has no --no-tuned,
+ * and tune.sh would then time every arm for an hour or more and save nothing. */
+static int tune_bench_has_saved_tuning(const char *bench)
+{
+    tune_cmd_t c = { .buf = (char[1200]){0}, .n = 1200 };
+    tune_word(&c, bench);
+    tune_cat(&c, " --help 2>&1");
+    if (c.over) return 0;
+    FILE *f = popen(c.buf + 1, "r");   /* +1: tune_word's leading space */
+    if (!f) return 0;
+    char *line = NULL;
+    size_t cap = 0;
+    int found = 0;
+    while (getline(&line, &cap, f) > 0)
+        if (strstr(line, "--no-tuned")) found = 1;
+    free(line);
+    pclose(f);
+    return found;
+}
+
+/* Where bench reads and tune.sh writes the saved entry (bench --help: --tuned),
+ * printed so the operator can see it is the same HOME the client runs under.
+ * Must resolve exactly as bench's tuned_default_path (cuda-sieve bench/tuned.c)
+ * does, or this line names a file bench never reads: per the XDG spec, a
+ * RELATIVE XDG_CONFIG_HOME is invalid and ignored. */
+static void tune_saved_path(char *out, size_t n)
+{
+    const char *x = getenv("XDG_CONFIG_HOME");
+    const char *h = getenv("HOME");
+    if (x && x[0] == '/')  snprintf(out, n, "%s/cuda-sieve/tuned.txt", x);
+    else if (h && *h)      snprintf(out, n, "%s/.config/cuda-sieve/tuned.txt", h);
+    else                   snprintf(out, n, "(none: no absolute XDG_CONFIG_HOME, "
+                                    "and HOME is not set)");
+}
+
+/* The next pilot width, from the pilots so far that found relations: the last
+ * one, plus the one before it when there is one (npts 2). A run's wall is
+ * bench's fixed startup plus a per-width cost, so two widths pin both and the
+ * width for the target follows directly. Scaling the wall in proportion would
+ * not: with startup in it, it overshoots narrow, and when startup alone is
+ * past the target it walks the band down toward nothing while the wall barely
+ * moves. With one point, a clamped proportional step. With two whose walls
+ * are within noise of each other -- or where the narrower run was the slower
+ * -- the slope is not a measurement: that is startup swamping the sieve, so
+ * widen until the sieve part shows. (Trusting a near-zero slope picks a band
+ * thousands of times too wide, measured on a fake bench with a 6 s startup.) */
+static uint32_t tune_next_width(const double *pw, const double *ps, int npts,
+                                uint32_t wmax)
+{
+    const double w = pw[npts - 1], s = ps[npts - 1];
+    double nw;
+    if (npts == 2 && pw[0] != pw[1]) {
+        const double ds = ps[1] - ps[0];
+        const double smax = ps[0] > ps[1] ? ps[0] : ps[1];
+        const double wbig = pw[0] > pw[1] ? pw[0] : pw[1];
+        double rate = ds / (pw[1] - pw[0]);   /* s per unit width */
+        if ((ds < 0 ? -ds : ds) < 0.05 * smax) {
+            nw = wbig * 16.0;
+        } else if (rate > 0) {
+            double start = s - rate * w;
+            if (start < 0) start = 0;
+            /* What is left of the target after startup, but never under half
+             * of it: a startup that eats the whole target (no --fb1, a slow
+             * card) must still leave a sieve worth timing, even though the
+             * run then goes past tune.sh's 60 s. */
+            double sieve = TUNE_RUN_TARGET_S - start;
+            if (sieve < TUNE_RUN_TARGET_S / 2) sieve = TUNE_RUN_TARGET_S / 2;
+            nw = sieve / rate;
+        } else {
+            nw = wbig * 4.0;
+        }
+    } else {
+        double scale = TUNE_RUN_TARGET_S / (s > 0.1 ? s : 0.1);
+        if (scale > 16.0)  scale = 16.0;
+        if (scale < 0.125) scale = 0.125;
+        nw = w * scale;
+    }
+    if (nw < 16.0) nw = 16.0;
+    return nw >= (double)wmax ? wmax : (uint32_t)nw;
+}
+
+/* Size the band so one timed run takes ~TUNE_RUN_TARGET_S. Per-q cost varies
+ * by an order of magnitude between jobs and cards, so no fixed width is right
+ * for both a logI 14 job on a 5090 and a logI 16 one on a 3060. A pilot's
+ * wall includes bench's startup just as tune.sh's runs do, which is the
+ * quantity tune.sh's 10-60 s advice is about. `pargs` must carry --no-tuned
+ * when bench reads saved tuning: tune.sh times every arm with it, so a pilot
+ * that applied an old entry would size the band for a speed its runs do not
+ * have. Returns 0 with *width set, or 1 (cancelled, bench failed, or no pilot
+ * found a relation). */
+static int tune_calibrate(const client_cfg_t *cfg, const char *job, char side,
+                          const char *pargs, const char *fb1, uint32_t q0,
+                          uint32_t *width)
+{
+    char outfile[320];
+    snprintf(outfile, sizeof(outfile), "%s/tune-pilot.dat", cfg->workdir);
+    /* The band is [q0, q0+w-1] inclusive, so q0 >= 1 always leaves w >= 1. */
+    const uint32_t wmax = UINT32_MAX - q0 + 1;
+    uint32_t w = *width < wmax ? *width : wmax;
+    double pw[2] = {0}, ps[2] = {0};   /* the model's points; see tune_next_width */
+    int npts = 0, measured = 0, capped = 0, ran = 0;
+    uint32_t ran_w = w;   /* width of the last pilot actually run */
+    double secs = 0.0;
+
+    for (int k = 1; k <= TUNE_PILOTS_MAX; k++) {
+        ran = k;
+        ran_w = w;
+        printf("pilot %d    : q [%u, %lu] ...\n", k, q0,
+               (unsigned long)q0 + w - 1);
+        fflush(stdout);
+        bench_cancel_t cc = {
+            .deadline_ms = monotonic_ms() + (int64_t)TUNE_PILOT_CAP_S * 1000
+        };
+        struct timeval t0, t1;
+        gettimeofday(&t0, NULL);
+        int rc = sieve_run_cuda(cfg->cuda_bench, job, outfile, q0, w, side,
+                                pargs, fb1, cfg->cuda_device,
+                                bench_should_cancel, &cc);
+        gettimeofday(&t1, NULL);
+        secs = elapsed_seconds(t0, t1);
+        long long rels = rc == 0 ? count_newlines(outfile) : 0;
+        unlink(outfile);
+        if (shutdown_phase() >= SHUTDOWN_DRAINING) return 1;
+        if (rc != 0 && monotonic_ms() >= cc.deadline_ms) {
+            /* Stopped at the cap: proof the band is too wide, not a failure.
+             * The real wall is at least `secs`, so scaling by it can only
+             * undershoot, and the next pilot corrects that. Not a model point:
+             * its wall is a bound, not a measurement. */
+            capped++;
+            double nw = (double)w * TUNE_RUN_TARGET_S / secs;
+            uint32_t next = nw < 16.0 ? 16u : (uint32_t)nw;
+            printf("pilot %d    : stopped at the %d s cap; narrowing to %u\n",
+                   k, TUNE_PILOT_CAP_S, next);
+            fflush(stdout);
+            if (next >= w) break;   /* already at the floor */
+            w = next;
+            continue;
+        }
+        if (rc != 0) {
+            fprintf(stderr, "tune: pilot run failed (bench returned %d); fix "
+                    "that before tuning — tune.sh would fail the same way.\n", rc);
+            return 1;
+        }
+        printf("pilot %d    : %.1fs, %lld relations\n", k, secs, rels);
+        fflush(stdout);
+        if (rels <= 0) {
+            /* Possibly no special-q with a root in the window: widen, don't
+             * scale. If even that finds nothing, see below. */
+            if (w == wmax) break;
+            w = w > wmax / 4 ? wmax : w * 4;
+            continue;
+        }
+        measured = 1;
+        if (secs >= TUNE_RUN_LO_S && secs <= TUNE_RUN_HI_S) {
+            *width = w;
+            return 0;
+        }
+        if (npts == 2) { pw[0] = pw[1]; ps[0] = ps[1]; npts = 1; }
+        pw[npts] = (double)w;
+        ps[npts] = secs;
+        npts++;
+        uint32_t next = tune_next_width(pw, ps, npts, wmax);
+        /* Within 10% of what was just timed, another pilot would only repeat
+         * it: this is as close as the model gets -- startup past the target,
+         * or the band already reaching the last q a uint32 holds. */
+        if ((double)next >= 0.9 * w && (double)next <= 1.1 * w) {
+            if (w == wmax && secs < TUNE_RUN_LO_S)
+                printf("tune       : the band reaches q=%u, the top of the "
+                       "32-bit q range; using width %u (%.1fs per run).\n",
+                       UINT32_MAX, w, secs);
+            else
+                printf("tune       : startup dominates the run (%.1fs at width "
+                       "%u); using width %u.\n", secs, w, next);
+            *width = next;
+            return 0;
+        }
+        w = next;
+    }
+    if (!measured) {
+        if (capped)
+            fprintf(stderr, "tune: no pilot finished with relations (%d hit the "
+                    "%d s cap, the rest found none). Pass --qrange=W to pick "
+                    "the band yourself.\n", capped, TUNE_PILOT_CAP_S);
+        else
+            fprintf(stderr, "tune: %d pilots up to width %u at q=%u found no "
+                    "relations at all, so tune.sh would fail on its first run. "
+                    "Check the job and side=%c (does the GPU client get "
+                    "relations on this job?), or pass --q=<special-q> to tune "
+                    "elsewhere in the range.\n", ran, ran_w, q0, side);
+        return 1;
+    }
+    printf("tune       : %d pilots did not land in %.0f-%.0f s (last %.1fs); "
+           "using width %u from the timings so far.\n",
+           TUNE_PILOTS_MAX, TUNE_RUN_LO_S, TUNE_RUN_HI_S, secs, w);
+    *width = w;
+    return 0;
+}
+
+static int tune_should_cancel(void *ctx)
+{
+    (void)ctx;
+    return shutdown_phase() >= SHUTDOWN_DRAINING;
+}
+
+/* Returns tune.sh's exit code (0 done, 1 a run failed, 2 refused, 3 card got
+ * busy, 4 budget ran out), 1 for a setup failure here, 2 for bad arguments. */
+static int run_tune(int argc, char **argv, client_cfg_t *cfg)
+{
+    /* ---- arguments ---- */
+    int64_t q_override = 0, qrange = 0, minutes = 0, rounds = 0;
+    const char *s;
+    if ((s = flag(argc, argv, "--q")) && *s &&
+        (parse_int64_arg(s, &q_override) != 0 || q_override < 1 ||
+         q_override > 0xFFFFFFFF)) {
+        fprintf(stderr, "tune: --q must be an integer in 1..4294967295\n");
+        return 2;
+    }
+    if ((s = flag(argc, argv, "--qrange")) && *s &&
+        (parse_int64_arg(s, &qrange) != 0 || qrange < 1 || qrange > 100000000)) {
+        fprintf(stderr, "tune: --qrange must be an integer in 1..100000000\n");
+        return 2;
+    }
+    if ((s = flag(argc, argv, "--minutes")) && *s &&
+        (parse_int64_arg(s, &minutes) != 0 || minutes < 1 || minutes > 100000)) {
+        fprintf(stderr, "tune: --minutes must be a whole number of minutes >= 1\n");
+        return 2;
+    }
+    if ((s = flag(argc, argv, "--rounds")) && *s &&
+        (parse_int64_arg(s, &rounds) != 0 || rounds < 3 || rounds > 100)) {
+        fprintf(stderr, "tune: --rounds must be an integer in 3..100 (tune.sh's floor is 3)\n");
+        return 2;
+    }
+    const int quick   = flag(argc, argv, "--quick")   != NULL;
+    const int no_save = flag(argc, argv, "--no-save") != NULL;
+    const int force   = flag(argc, argv, "--force")   != NULL;
+    /* --minutes is the operator's budget for the whole command, so what the
+     * factor-base build and the pilots spend comes out of tune.sh's -t. */
+    const int64_t t_start = monotonic_ms();
+
+    char tune_sh[300];
+    if ((s = flag(argc, argv, "--tune-sh")) && *s) {
+        snprintf(tune_sh, sizeof(tune_sh), "%s", s);
+    } else {
+        const char *slash = strrchr(cfg->cuda_bench, '/');
+        if (slash)
+            snprintf(tune_sh, sizeof(tune_sh), "%.*s/tune.sh",
+                     (int)(slash - cfg->cuda_bench), cfg->cuda_bench);
+        else
+            snprintf(tune_sh, sizeof(tune_sh), "tune.sh");
+    }
+
+    /* ---- local preflight: everything that would waste an hour ---- */
+    if (access(cfg->cuda_bench, X_OK) != 0) {
+        fprintf(stderr, "tune: --cuda-bench %s is not executable\n", cfg->cuda_bench);
+        return 2;
+    }
+    if (access(tune_sh, R_OK) != 0) {
+        fprintf(stderr, "tune: no tune.sh at %s (pass --tune-sh=<path>); it "
+                "ships in cuda-sieve's bench/ directory\n", tune_sh);
+        return 2;
+    }
+    const int bench_tuned = tune_bench_has_saved_tuning(cfg->cuda_bench);
+    if (!no_save && !bench_tuned) {
+        fprintf(stderr, "tune: %s predates saved tuning (no --no-tuned in its "
+                "--help), so tune.sh would time every arm and save nothing.\n"
+                "tune: rebuild cuda-sieve's bench, or pass --no-save to time "
+                "it anyway.\n", cfg->cuda_bench);
+        return 2;
+    }
+
+    /* The ps pattern tune.sh will use. --force empties it for tune.sh too
+     * (TUNE_BUSY="" is tune.sh's "skip this check"), so a forced tune is not
+     * refused later, after the pilots, by the check it was told to skip. */
+    if (force) setenv("TUNE_BUSY", "", 1);
+    const char *busy_env = getenv("TUNE_BUSY");
+    char busy_def[512];
+    tune_sh_busy_default(tune_sh, busy_def, sizeof(busy_def));
+    const char *busy_pat = busy_env ? busy_env : busy_def;
+    if (!busy_env && busy_def[0] && tune_pattern_matches_self(busy_def)) {
+        fprintf(stderr, "tune: %s is too old for this command: its pattern for "
+                "a running GPU client,\n    %s\nmatches this `tune` process "
+                "itself, so it would refuse to start every time.\n"
+                "tune: update the cuda-sieve checkout (c2d8d9f or later), or "
+                "pass --force (which skips that check).\n", tune_sh, busy_def);
+        return 2;
+    }
+    {
+        char why[400];
+        int busy = tune_card_busy(busy_pat, !force, why, sizeof(why));
+        if (busy == TUNE_BUSY_PROC) {
+            fprintf(stderr, "tune: the card is not idle: %s.\n"
+                    "tune: stop whatever is on the card first. tune.sh makes "
+                    "this same check and has no switch to skip it, so --force "
+                    "does not either.\n", why);
+            return 2;
+        }
+        if (busy != TUNE_IDLE) {
+            fprintf(stderr, "tune: the card is not idle: %s.\n"
+                    "tune: stop the GPU client first (timings on a shared card "
+                    "are not measurements), or pass --force if this is a "
+                    "false alarm.\n", why);
+            return 2;
+        }
+    }
+
+    char saved[600];
+    tune_saved_path(saved, sizeof(saved));
+    char card[256];
+    gpu_describe(card, sizeof(card));
+    printf("=== cuda-sieve tune for the current job ===\n");
+    printf("card       : %s\n", card[0] ? card : "(nvidia-smi unavailable)");
+    printf("bench      : %s\n", cfg->cuda_bench);
+    printf("tune.sh    : %s\n", tune_sh);
+    printf("saved file : %s%s\n", saved, no_save ? "  (--no-save: not written)" : "");
+    fflush(stdout);
+
+    /* ---- the job, exactly as a lease would see it ---- */
+    if (mkdir_p(cfg->workdir) != 0) return 1;
+    http_limiter_init(cfg->http_concurrency, cfg->http_interval_ms);
+    struct mg_mgr mgr;
+    mg_mgr_init(&mgr);
+
+    proto_lease_response_t lease;
+    int64_t qmin = 0, qmax = 0;
+    if (bench_fetch_params(&mgr, cfg, "tune", &lease, &qmin, &qmax) != 0) {
+        mg_mgr_free(&mgr);
+        return 1;
+    }
+    char badtok[160];
+    int arc = scrub_lease_gpu_args(cfg, &lease, badtok, sizeof(badtok));
+    if (arc != 0) {
+        fprintf(stderr, "tune: refusing the job's gpu_args: '%s' %s. Pass "
+                "--gpu-args=\"...\" to override.\n",
+                badtok, sieve_args_strerror(arc));
+        mg_mgr_free(&mgr);
+        return 1;
+    }
+    char derived[192];
+    const char *gsrc = NULL;
+    const char *gargs = effective_gpu_args(cfg, &lease, derived,
+                                           sizeof(derived), &gsrc);
+    if (!gargs[0]) {
+        /* A tune at bench's default geometry is keyed to a logI/J the job
+         * never runs, so it could never apply. Unlike benchmark, refuse. */
+        fprintf(stderr, "tune: no gpu_args, and no rectangle can be derived "
+                "from siever '%s'. Pass --gpu-args=\"--logI N --J M\" for the "
+                "geometry this job's leases run at.\n", lease.siever);
+        mg_mgr_free(&mgr);
+        return 1;
+    }
+    int64_t anchor = q_override ? q_override : qmin;
+    if (anchor < 1 || anchor > 0xFFFFFFFF) {
+        fprintf(stderr, "tune: server reports no q range (q_min=%lld); pass "
+                "--q=<special-q>.\n", (long long)qmin);
+        mg_mgr_free(&mgr);
+        return 1;
+    }
+    (void)qmax;
+    const uint32_t q0 = (uint32_t)anchor;
+    printf("job        : %.16s  siever %s %s  side=%c\n",
+           lease.file_sha256_hex, lease.siever,
+           lease.siever_args[0] ? lease.siever_args : "", lease.side);
+    printf("geometry   : %s   [%s]\n", gargs, gsrc);
+    printf("anchor q   : %u%s\n", q0, q_override ? " (--q)" : " (campaign q_min)");
+    fflush(stdout);
+
+    char job_local[256];
+    if (ensure_file_cached(&mgr, cfg, &lease, job_local, sizeof(job_local)) != 0) {
+        fprintf(stderr, "tune: could not fetch the job file.\n");
+        mg_mgr_free(&mgr);
+        return 1;
+    }
+    const char *job = cuda_job_file(job_local);
+
+    char fb1buf[320];
+    ensure_gpu_fb_cached(cfg, &lease, job, gargs, &mgr, fb1buf, sizeof(fb1buf));
+    mg_mgr_free(&mgr);   /* done with the server */
+    const char *fb1 = fb1buf[0] ? fb1buf : NULL;
+    printf("factor base: %s\n", fb1 ? fb1 : "none (bench builds it every run)");
+    if (!fb1)
+        fprintf(stderr, "tune: WARNING — no --fb1 cache (pass --fbgen-gpu or "
+                "--fb1). Every timed run includes the factor-base build, which "
+                "dilutes the differences being measured.\n");
+    if (shutdown_phase() >= SHUTDOWN_DRAINING) {
+        fprintf(stderr, "tune: cancelled before tune.sh started; nothing was saved.\n");
+        return 1;
+    }
+
+    /* ---- band width ---- */
+    uint32_t width = qrange > 0 ? (uint32_t)qrange : TUNE_PILOT_WIDTH;
+    if (qrange > 0) {
+        printf("band       : %u wide (--qrange)\n", width);
+    } else {
+        printf("band       : sizing with pilot runs (target ~%.0f s per run)\n",
+               TUNE_RUN_TARGET_S);
+        fflush(stdout);
+        char pargs[256];
+        snprintf(pargs, sizeof(pargs), "%s%s", gargs,
+                 bench_tuned ? " --no-tuned" : "");
+        if (tune_calibrate(cfg, job, lease.side, pargs, fb1, q0, &width) != 0) {
+            if (shutdown_phase() >= SHUTDOWN_DRAINING)
+                fprintf(stderr, "tune: cancelled during the pilot runs; "
+                        "nothing was saved.\n");
+            return 1;
+        }
+        printf("band       : %u wide\n", width);
+    }
+    /* Same inclusive top edge sieve_run_cuda passes: cuda-sieve's --qrange
+     * MIN:MAX includes MAX. q0 >= 1, so clamping to the last q a uint32 holds
+     * still leaves at least one. */
+    if (width > UINT32_MAX - q0 + 1) width = UINT32_MAX - q0 + 1;
+    const unsigned long qtop = (unsigned long)q0 + width - 1;
+
+    int64_t tmin = minutes;
+    if (minutes) {
+        /* Nearest minute: tune.sh's -t is whole minutes, and rounding a few
+         * seconds of setup UP would cost every run a minute of its budget. */
+        int64_t spent = (monotonic_ms() - t_start + 30000) / 60000;
+        tmin = minutes - spent;
+        if (tmin < 1) {
+            fprintf(stderr, "tune: the factor-base build and pilot runs used "
+                    "the whole --minutes=%lld budget (%lld min); nothing was "
+                    "saved. Allow more, or pass --qrange to skip the pilots.\n",
+                    (long long)minutes, (long long)spent);
+            return 4;
+        }
+        if (spent > 0)
+            printf("budget     : %lld of --minutes=%lld left for tune.sh\n",
+                   (long long)tmin, (long long)minutes);
+    }
+
+    /* ---- tune.sh ---- */
+    char outdir[400];
+    {
+        char stamp[32];
+        time_t now = time(NULL);
+        struct tm tmv;
+        localtime_r(&now, &tmv);
+        strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tmv);
+        snprintf(outdir, sizeof(outdir), "%s/tune-%.8s-logI%d-%s",
+                 cfg->workdir, lease.file_sha256_hex, gpu_args_logI(gargs),
+                 stamp);
+    }
+
+    char buf[4096];
+    tune_cmd_t c = { .buf = buf, .n = sizeof(buf) };
+    tune_cat(&c, "sh");
+    tune_word(&c, tune_sh);
+    tune_cat(&c, " -b");  tune_word(&c, cfg->cuda_bench);
+    tune_cat(&c, " -o");  tune_word(&c, outdir);
+    if (rounds)  tune_cat(&c, " -r %lld", (long long)rounds);
+    if (tmin)    tune_cat(&c, " -t %lld", (long long)tmin);
+    if (quick)   tune_cat(&c, " -q");
+    if (no_save) tune_cat(&c, " -n");
+    /* From here on: sieve_run_cuda's line, minus --relations and --restart
+     * (tune.sh names its own relation file per run). */
+    tune_cat(&c, " -- --pipeline --cofactor --poly");
+    tune_word(&c, job);
+    tune_cat(&c, " --sq-side %d --qrange %u:%lu", lease.side == 'a' ? 1 : 0,
+             q0, qtop);
+    if (fb1) { tune_cat(&c, " --fb1"); tune_word(&c, fb1); }
+    if (cfg->cuda_device >= 0) tune_cat(&c, " --device %d", cfg->cuda_device);
+    /* Rebuilt from parsed integers by scrub_lease_gpu_args / derive_gpu_args,
+     * or the operator's own --gpu-args: several words, deliberately unquoted,
+     * exactly as sieve_run_cuda appends them. */
+    tune_cat(&c, " %s", gargs);
+    if (c.over) {
+        fprintf(stderr, "tune: command line too long (paths too long?)\n");
+        return 1;
+    }
+
+    printf("\nrunning    : %s\n", buf);
+    printf("report     : %s/report.txt\n\n", outdir);
+    fflush(stdout);
+
+    /* Own process group, like a siever: the first Ctrl-C reaches us, not
+     * tune.sh, and we SIGTERM its group. tune.sh writes the saved file only
+     * at the very end, so a cancelled tune leaves the old entry in place. */
+    int rc = sieve_run_command(buf, tune_should_cancel, NULL);
+
+    printf("\n");
+    switch (rc) {
+    case 0:
+        printf("tune: finished. Whatever tune.sh decided (its report is above "
+               "and in %s/report.txt) is in %s.\n"
+               "tune: bench applies it to every --pipeline run on this card at "
+               "logI %d, so the GPU client needs no change: restart it and its "
+               "bench banner prints a 'tuned:' line naming what it applied. The "
+               "client must run with the same HOME/XDG_CONFIG_HOME as this "
+               "command.\n"
+               "tune: an entry is per card per logI, and declined when J "
+               "differs, so a later job at this logI with another J needs its "
+               "own tune (which replaces this one).\n",
+               outdir, no_save ? "nothing (--no-save)" : saved,
+               gpu_args_logI(gargs));
+        break;
+    case 1: fprintf(stderr, "tune: a run failed or its relations differed; "
+                    "nothing was saved. See %s.\n", outdir); break;
+    case 2: fprintf(stderr, "tune: tune.sh refused to start (reason above).\n"); break;
+    case 3: fprintf(stderr, "tune: the card became busy partway through; "
+                    "nothing was saved.\n"); break;
+    case 4: fprintf(stderr, "tune: the --minutes budget ran out; nothing was "
+                    "saved. Allow more time, or add --quick.\n"); break;
+    default:
+        if (shutdown_phase() >= SHUTDOWN_DRAINING)
+            fprintf(stderr, "tune: cancelled; nothing was saved.\n");
+        else
+            fprintf(stderr, "tune: tune.sh exited with %d.\n", rc);
+        if (rc < 0 || rc > 4) rc = 1;
+        break;
+    }
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     int is_bench = (argc > 1 && strcmp(argv[1], "benchmark") == 0);
+    int is_tune  = (argc > 1 && strcmp(argv[1], "tune") == 0);
 
     if (is_bench && flag(argc, argv, "--help") != NULL) {
         bench_usage();
         return 0;
+    }
+    if (is_tune && flag(argc, argv, "--help") != NULL) {
+        tune_usage();
+        return 0;
+    }
+
+    /* tune is GPU-only, so --engine=cuda is implied rather than demanded:
+     * parse_config needs it to accept --cuda-bench in place of --siever, and
+     * that is the only engine tune can mean. An explicit other engine is a
+     * mistake worth naming. */
+    if (is_tune) {
+        const char *u = flag(argc, argv, "--server-url");
+        const char *t = flag(argc, argv, "--token");
+        const char *b = flag(argc, argv, "--cuda-bench");
+        const char *e = flag(argc, argv, "--engine");
+        if (e && strcmp(e, "cuda") != 0) {
+            fprintf(stderr, "tune: tunes cuda-sieve on a card; --engine=%s "
+                    "has nothing to tune\n", e);
+            return 2;
+        }
+        if (!u || !*u || !t || !*t || !b || !*b) {
+            tune_usage();
+            return 2;
+        }
+        if (!e) {
+            char **targv = malloc(((size_t)argc + 2) * sizeof(*targv));
+            if (!targv) return 1;
+            memcpy(targv, argv, (size_t)argc * sizeof(*targv));
+            targv[argc] = (char *)"--engine=cuda";
+            targv[argc + 1] = NULL;
+            argv = targv;   /* lives for the process; nothing to free */
+            argc++;
+        }
     }
 
     /* Show the benchmark usage (not the generic client usage parse_config would
@@ -4041,6 +4873,7 @@ int main(int argc, char **argv)
     client_cfg_t cfg;
     if (parse_config(argc, argv, &cfg) != 0) return 2;
 
+    g_no_lease_run = is_bench || is_tune;
     signal(SIGINT,  on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
@@ -4059,6 +4892,7 @@ int main(int argc, char **argv)
         }
         return run_benchmark(argc, argv, &cfg);
     }
+    if (is_tune) return run_tune(argc, argv, &cfg);
 
     if (mkdir_p(cfg.workdir) != 0) return 1;
 

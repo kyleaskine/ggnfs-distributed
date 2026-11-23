@@ -82,6 +82,12 @@ typedef struct {
 int proto_decode_lease_response(const char *body, size_t body_len,
                                 proto_lease_response_t *out);
 
+/* 1 if `s` is exactly 64 lowercase hex digits: the only shape a job sha may
+ * have before the client builds a cache path from it. proto_decode_lease_response
+ * applies it; anything else that takes a sha off the wire (the /stats read
+ * behind `benchmark` and `tune`) must call it too. */
+int proto_is_sha256_hex(const char *s);
+
 /* Build the JSON request body for POST /lease. Caller free()s.
  * `class` is the workunit class this client wants ("cpu" / "gpu"); NULL
  * means "cpu". `want_block` asks for a block lease; `block_max_members` (0 =

@@ -157,7 +157,7 @@ What remains is that the command is still *composed as a shell string*. Every fi
 `--siever-args="..."` on `init` is stored in `meta.siever_args` and sent to every client in the `/lease` response, where it goes through `sieve_sanitize_args` above before reaching `sieve_run_local` — so it must use flags that table knows, currently just `-J`. Used for tunables every worker should share — e.g. `-J 16` for a larger I-sieve area. To change it on an existing jobdir without reinitializing, edit meta directly: `sqlite3 jobdir/job.db "UPDATE meta SET value='-J 16' WHERE key='siever_args'"` and restart `serve`.
 
 ### Client bootstrap
-`setup-client.sh` is the single bootstrap for both CPU and GPU workers, replacing the old `ggnfs-client.sh` / `cuda-client.sh` pair. It detects what the box can do, takes `--cpu` / `--gpu` / `--both`, and writes the four runner scripts (`run-client.sh`, `benchmark.sh`, `run-cuda-client.sh`, `benchmark-gpu.sh`) — those stay separate, since running a siever and setting a box up are different jobs. GPU prerequisites are fatal only when GPU was *explicitly* asked for; under auto-detect a box with no `nvidia-smi`/`nvcc` falls back to CPU with a notice, which is what makes one `curl | bash` URL safe to point at any machine.
+`setup-client.sh` is the single bootstrap for both CPU and GPU workers, replacing the old `ggnfs-client.sh` / `cuda-client.sh` pair. It detects what the box can do, takes `--cpu` / `--gpu` / `--both`, and writes the runner scripts (`run-client.sh`, `benchmark.sh`, and on a GPU box `run-cuda-client.sh`, `benchmark-gpu.sh`, `tune-gpu.sh`) — those stay separate, since running a siever and setting a box up are different jobs. GPU prerequisites are fatal only when GPU was *explicitly* asked for; under auto-detect a box with no `nvidia-smi`/`nvcc` falls back to CPU with a notice, which is what makes one `curl | bash` URL safe to point at any machine.
 
 **CPU and GPU get independent client ids, not one id with suffixes.** The defaults are derived from the hardware — `hw_tag_cpu` pulls the model number out of `/proc/cpuinfo` and `hw_tag_gpu` out of `nvidia-smi`, giving `KyleAskine-9800X3D` and `KyleAskine-5070` from a base of `KyleAskine`. A dashboard row then says which silicon produced the relations, which `KyleAskine` sitting next to `KyleAskine-gpu0` does not, and on a two-card box the CPU fleet is no longer the one entry with no tag. `--cpu-client-id=` / `--gpu-client-id=` override outright, so an unusual part deriving an ugly tag costs nothing. When two cards would derive the same name the device index is appended — the server keeps one live lease per `client_id`, so identically-named cards would fight over it.
 
@@ -382,6 +382,70 @@ coordinator. `cuda-client.sh` bootstraps a GPU worker and writes
 `run-cuda-client.sh` and `benchmark-gpu.sh`. Like `ggnfs-client.sh` it bakes in
 the live server and token, so all of them are gitignored and deployed by copying
 to the webserver rather than by being cloned.
+
+**Tuning a GPU box: `ggnfs-sieve-client tune`** (`run_tune` in `client.c`;
+`setup-client.sh` writes a `tune-gpu.sh` wrapper, gitignored like the others
+since it bakes in the token). This runs cuda-sieve's `bench/tune.sh` on the card
+for the coordinator's **current** job. tune.sh saves its winner to bench's
+saved-tuning file (`~/.config/cuda-sieve/tuned.txt`), and bench applies it to
+every later `--pipeline` run on that card at that logI by itself. So the client
+has no flag for *using* a tune. What this command has to get right is that
+tune.sh times exactly the bench line a lease runs:
+- It resolves everything through the lease path's own functions:
+  `bench_fetch_params` (`/stats`, no lease), `scrub_lease_gpu_args`,
+  `cuda_job_file`, `effective_gpu_args`, `ensure_gpu_fb_cached`.
+- It passes `sieve_run_cuda`'s flags minus `--relations`/`--restart`.
+- All of those are in bench's plain base (`TUNED_BASE_OK`, cuda-sieve
+  `bench/tuned.c`). A flag outside that list makes tune.sh time everything and
+  then refuse to save.
+
+An entry is keyed on card + logI and **declined whole when J differs**. A tune
+at a different geometry from the leases' therefore never applies, which is why
+`tune` refuses when no rectangle can be derived instead of falling back to
+bench's default the way `benchmark` does. Different jobs at one logI with
+different J (I15e `-J 15` and I16e are both logI 16) replace each other's entry.
+
+Pilot runs size the band to about 30 s per run, since tune.sh wants 10–60 s and
+per-q cost varies 10x across jobs and cards. `--qrange` skips the pilots. The
+details that matter (`tune_calibrate` / `tune_next_width`):
+- **Pilots run with `--no-tuned`**, as every tune.sh arm does. Otherwise a
+  re-tune sizes the band at the old entry's speed.
+- **After two pilots, the next width comes from a fitted startup + per-width
+  cost, not from scaling the wall in proportion.** With startup in the wall,
+  proportional scaling overshoots narrow. When startup alone passes the target
+  (no `--fb1`, a slow card), it walks the band down to a couple of special-q
+  while the wall barely moves.
+- **A pilot stopped at the 900 s cap narrows the band.** It is not a failure.
+- **Pilots that find no relations at all refuse with the likely causes.** They
+  do not hand tune.sh a band that fails its first run with a generic message.
+- **`--minutes` is a budget for the whole command.** tune.sh's `-t` gets what
+  the factor-base build and pilots leave.
+
+Preflight refuses these cases, each of which would otherwise waste the run:
+- **A bench with no `--no-tuned` in its `--help`.** tune.sh would time for an
+  hour and save nothing.
+- **A busy card.** The checks are a compute process in `nvidia-smi`,
+  utilisation ≥20% (under WSL that is the only sign of a Windows-side GPU
+  client), or a GPU client in `ps`. They run before the pilots, because pilots
+  timed on a shared card size the band wrong. A hit is rechecked 3 s later,
+  as tune.sh's `busy_now` does: `nvidia-smi` keeps listing a process briefly
+  after it exits, which is exactly the moment after the client is stopped.
+- **A missing tune.sh.** Its default location is next to `--cuda-bench`.
+- **A tune.sh whose ps pattern matches `tune` itself.** tune.sh before
+  cuda-sieve c2d8d9f had that default, and it refused every tune.
+
+**`--force` skips only what it can skip end to end.** That is the
+utilisation check, plus the `ps` check here and in tune.sh: it sets
+`TUNE_BUSY=""`, which is tune.sh's "skip". tune.sh's `nvidia-smi` check has no
+switch, so `tune` still refuses on it under `--force`. Doing otherwise just
+moves the same refusal to after the pilots.
+
+**There is no copy of tune.sh's ps pattern in the client.** The pattern is
+`TUNE_BUSY` if set, else the `BUSY_DEFAULT='...'` line read out of the tune.sh
+being run (`tune_sh_busy_default`). It matches a sieving client (a `--` flag
+straight after the binary) or a GPU `benchmark`, but not `tune`. A copy kept
+here by hand would drift silently: a new client name added in tune.sh would be
+missed by both checks.
 
 ## Things that have bitten people (load-bearing detail)
 

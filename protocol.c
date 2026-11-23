@@ -150,7 +150,7 @@ static int64_t copy_int_field(cJSON *root, const char *name, int64_t fallback)
  * as "malformed response, back off", and a new use site added later inherits
  * the guarantee instead of having to remember it.
  */
-static int is_hex64(const char *s)
+int proto_is_sha256_hex(const char *s)
 {
     if (!s) return 0;
     size_t n = 0;
@@ -245,7 +245,7 @@ int proto_decode_lease_response(const char *body, size_t body_len,
      * coordinator always satisfies these; anything that does not is either
      * broken or hostile, and either way the client should back off rather
      * than act on it. */
-    if (!is_hex64(out->file_sha256_hex))                   return -1;
+    if (!proto_is_sha256_hex(out->file_sha256_hex))        return -1;
     if (!is_safe_component(out->workunit_id, sizeof(out->workunit_id) - 1))
         return -1;
     if (!is_safe_component(out->output_name, sizeof(out->output_name) - 1))

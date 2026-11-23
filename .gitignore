@@ -29,6 +29,7 @@ ggnfs-client.sh
 run-client.sh
 run-cuda-client.sh
 benchmark-gpu.sh
+tune-gpu.sh
 archive/
 .locks/
 # Siever binaries setup-client.sh copies out of dist/ for this box's CPU tier.

@@ -72,8 +72,29 @@ On each worker box:
 
 That detects CPU vs GPU (`--cpu` / `--gpu` / `--both` to force it), builds the
 client, installs the sievers, and writes `run-client.sh` and `benchmark.sh`
-(plus `run-cuda-client.sh` / `benchmark-gpu.sh` on a GPU box). Or run the
-client directly:
+(plus `run-cuda-client.sh` / `benchmark-gpu.sh` / `tune-gpu.sh` on a GPU box).
+
+**Tuning a GPU for the current job.** `tune-gpu.sh` (or
+`ggnfs-sieve-client tune`) runs cuda-sieve's `bench/tune.sh` on the card using
+the coordinator's current job: the same `.job`, side, `--logI`/`--J` and
+factor-base cache a lease uses. bench saves the winner in
+`~/.config/cuda-sieve/tuned.txt` and applies it to every later lease on that
+card on its own. The client needs no new flag; restart it and bench's `tuned:`
+banner line names what it applied.
+
+Before running it:
+- Stop the GPU client first. The card must be idle, and `tune` refuses
+  otherwise.
+- Run it as the same user (same `HOME`) as the client.
+- Expect it to take about 1–4 hours. `--quick` shortens it; `--minutes=N`
+  caps the whole command, pilot runs included.
+- It needs cuda-sieve c2d8d9f or later, rebuilt (`make -C bench GPU_ARCH=native`).
+
+A saved tune is per card per logI, and is ignored when J differs, so tune again
+after switching to a job with a different geometry. `tune` takes no lease and
+never submits.
+
+Or run the client directly:
 
     ./ggnfs-sieve-client \
         --server-url=http://host:8080 \
