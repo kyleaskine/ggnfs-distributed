@@ -385,6 +385,19 @@ int verify_parse_file_check(const char *path,
 
     while ((n = rel_reader_getline(&reader, &line, &cap)) > 0) {
         lineno++;
+        /* Both lasieve4 and cuda-sieve terminate every relation line with '\n'.
+         * A final line without '\n' means the last stdio flush was dropped
+         * (e.g. ENOSPC on the worker), which can leave a syntactically valid
+         * truncated prefix that would otherwise slip past online verification. */
+        if (line[n - 1] != '\n') {
+            failed++;
+            if (out_first_reason && reason_buflen > 0 && out_first_reason[0] == '\0') {
+                snprintf(out_first_reason, reason_buflen,
+                         "line %lld: missing trailing newline (truncated output?)",
+                         (long long)lineno);
+            }
+            continue;
+        }
         size_t len = rstrip_eol(line, (size_t)n);
         if (len == 0) continue;
 
@@ -497,6 +510,15 @@ int verify_parse_file_full(const char *path,
 
     while ((n = rel_reader_getline(&reader, &line, &cap)) > 0) {
         lineno++;
+        if (line[n - 1] != '\n') {
+            failed++;
+            if (out_first_reason && reason_buflen > 0 && out_first_reason[0] == '\0') {
+                snprintf(out_first_reason, reason_buflen,
+                         "line %lld: missing trailing newline (truncated output?)",
+                         (long long)lineno);
+            }
+            continue;
+        }
         size_t len = rstrip_eol(line, (size_t)n);
         if (len == 0) continue;
 

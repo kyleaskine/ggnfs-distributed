@@ -350,13 +350,20 @@
     return '';
   }
 
+  function formatServerLine(s) {
+    var sargs = (s.siever_args || '').trim();
+    var gargs = (s.gpu_args || '').trim();
+    return 'siever ' + s.siever + (sargs ? ' ' + sargs : '') +
+      (gargs ? ' / gpu ' + gargs : '') +
+      ' / side ' + s.side +
+      ' / lease ' + s.lease_seconds + 's' +
+      ' / sweep ' + s.sweep_seconds + 's';
+  }
+
   function render(s) {
     window.__lastStats = s;
     document.getElementById('job-id').textContent     = '— job ' + s.job_id;
-    document.getElementById('server-line').textContent =
-      'siever ' + s.siever + ' / side ' + s.side +
-      ' / lease ' + s.lease_seconds + 's' +
-      ' / sweep ' + s.sweep_seconds + 's';
+    document.getElementById('server-line').textContent = formatServerLine(s);
 
     var w    = s.workunits;
     // Progress is measured in q-width, not workunit count. A gpu-class band is

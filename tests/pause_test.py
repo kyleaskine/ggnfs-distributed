@@ -18,7 +18,11 @@ class PauseTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.jobdir = Path(temp.name)
         job = self.jobdir / 'input.job'
-        job.write_text('c0: 1\nc1: 1\nY0: 1\nY1: 1\n')
+        job.write_text(
+            'c0: 1\nc1: 1\nY0: 1\nY1: 1\n'
+            'rlim: 1000\nalim: 1000\nlpbr: 20\nlpba: 20\n'
+            'mfbr: 40\nmfba: 40\nrlambda: 2.0\nalambda: 2.0\n'
+        )
         subprocess.run([
             str(SERVER), 'init', f'--job={job}', f'--jobdir={self.jobdir}',
             '--siever=gnfs-lasieve4I14e', '--qmin=100', '--qmax=300',

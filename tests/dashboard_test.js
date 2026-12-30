@@ -18,13 +18,13 @@ const html = fs.readFileSync(
   path.join(__dirname, '..', 'dashboard.html'), 'utf8');
 
 let src = '';
-for (const fn of ['clientGroupId', 'clientDeviceId', 'groupClients']) {
+for (const fn of ['clientGroupId', 'clientDeviceId', 'groupClients', 'formatServerLine']) {
   const m = html.match(new RegExp('\\n  function ' + fn + '\\(.*?\\n  \\}\\n', 's'));
   if (!m) { console.error('could not find ' + fn + '() in dashboard.html'); process.exit(2); }
   src += m[0];
 }
-const { clientDeviceId, groupClients } =
-  new Function(src + '\nreturn { clientDeviceId, groupClients };')();
+const { clientDeviceId, groupClients, formatServerLine } =
+  new Function(src + '\nreturn { clientDeviceId, groupClients, formatServerLine };')();
 
 let bad = 0;
 function chk(name, got, want) {
@@ -85,6 +85,28 @@ chk('zero seconds yields 0, not NaN',
               'hostile client_id does not reach Object.prototype');
   if (poisoned) bad++;
 }
+
+function chkStr(name, got, want) {
+  const ok = got === want;
+  console.log((ok ? '  ok   ' : '  FAIL ') + name +
+              (ok ? '' : '\n         got =' + JSON.stringify(got) +
+                         '\n         want=' + JSON.stringify(want)));
+  if (!ok) bad++;
+}
+
+chkStr('server line without args',
+  formatServerLine({ siever: 'gnfs-lasieve4I15e', siever_args: '', gpu_args: '',
+                     side: 'a', lease_seconds: 21600, sweep_seconds: 300 }),
+  'siever gnfs-lasieve4I15e / side a / lease 21600s / sweep 300s');
+chkStr('server line with siever_args',
+  formatServerLine({ siever: 'gnfs-lasieve4I15e', siever_args: '-J 15', gpu_args: '',
+                     side: 'a', lease_seconds: 21600, sweep_seconds: 300 }),
+  'siever gnfs-lasieve4I15e -J 15 / side a / lease 21600s / sweep 300s');
+chkStr('server line with siever_args and gpu_args',
+  formatServerLine({ siever: 'gnfs-lasieve4I15e', siever_args: '-J 15',
+                     gpu_args: '--logI 16 --J 16384',
+                     side: 'a', lease_seconds: 21600, sweep_seconds: 300 }),
+  'siever gnfs-lasieve4I15e -J 15 / gpu --logI 16 --J 16384 / side a / lease 21600s / sweep 300s');
 
 console.log(bad ? '\n' + bad + ' FAILURE(S)' : '\nall dashboard checks pass');
 process.exit(bad ? 1 : 0);

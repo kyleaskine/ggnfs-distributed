@@ -290,6 +290,35 @@ static int regular_file_size(const char *path, off_t *out_size)
     return 0;
 }
 
+/* Check whether `path` ends with '\n'.
+ * Returns:
+ *    1  read succeeded and the last byte is '\n'
+ *    0  read succeeded and the last byte is not '\n' (genuine truncation)
+ *   -1  I/O error (fopen/fseeko/fgetc failed; errno preserved)
+ *
+ * Both gnfs-lasieve4 and cuda-sieve terminate every relation line with '\n',
+ * so a non-empty file missing a trailing newline means the final stdio flush
+ * was lost (e.g. ENOSPC on /tmp — lasieve4 ignores fprintf/fclose errors and
+ * still exits 0). Keeping -1 distinct from 0 ensures a transient EMFILE or
+ * similar read error is never misreported as a truncated band. */
+static int file_ends_with_newline(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    int rc;
+    if (fseeko(f, -1, SEEK_END) != 0) {
+        rc = -1;
+    } else {
+        int ch = fgetc(f);
+        if (ch == EOF) rc = -1;
+        else           rc = (ch == '\n') ? 1 : 0;
+    }
+    int saved_errno = errno;
+    fclose(f);
+    errno = saved_errno;
+    return rc;
+}
+
 static int parse_int64_arg(const char *s, int64_t *out)
 {
     char *end = NULL;
@@ -2530,6 +2559,24 @@ static int stage_sieve(struct mg_mgr *mgr, pipe_slot_t *slot)
         unlink(slot->outfile);
         return -2;
     }
+    int nl = file_ends_with_newline(slot->outfile);
+    if (nl < 0) {
+        fprintf(stderr, "client: cannot inspect %s (%s); skipping submit, "
+                        "leaving %s for inspection\n",
+                slot->outfile, strerror(errno), slot->outfile);
+        if (shutdown_phase() >= SHUTDOWN_DRAINING)
+            release_active_lease(mgr, cfg, slot->active_idx);
+        return -2;
+    }
+    if (nl == 0) {
+        fprintf(stderr, "client: %s does not end with a newline (%lld bytes — "
+                        "truncated output or disk full?); skipping submit, "
+                        "releasing %s, leaving %s for inspection\n",
+                slot->outfile, (long long)outfile_size,
+                slot->lease.workunit_id, slot->outfile);
+        release_active_lease(mgr, cfg, slot->active_idx);
+        return -3;
+    }
     return 1;
 }
 
@@ -2595,7 +2642,7 @@ static int run_one_iteration(struct mg_mgr *mgr, const client_cfg_t *cfg, int wo
     if (r != 1) { slot_reset(&slot); return r; }   /* -3 reaches worker_main */
 
     r = stage_sieve(mgr, &slot);
-    if (r != 1) { slot_reset(&slot); return -2; }
+    if (r != 1) { slot_reset(&slot); return (r == -3) ? -3 : -2; }
 
     r = stage_submit(mgr, &slot);
     slot_reset(&slot);
@@ -3025,8 +3072,11 @@ static void pipeline_run(const client_cfg_t *base_cfg, int worker_idx)
              * siever that fails instantly — a wrong --cuda-bench path exits 127
              * in about 150 ms — becomes a lease-and-abandon storm that drains
              * the available pool into 'leased' rows nobody is working on. */
+            int64_t ib = base_cfg->idle_backoff_seconds;
+            if (r == -3 && ib < MISCONFIG_BACKOFF_SECONDS)
+                ib = MISCONFIG_BACKOFF_SECONDS;
             for (int64_t i = 0;
-                 i < base_cfg->idle_backoff_seconds &&
+                 i < ib &&
                  shutdown_phase() == SHUTDOWN_RUNNING;
                  i++) {
                 pthread_mutex_lock(&p.mu);

@@ -359,7 +359,54 @@ static void usage_init(void)
         "                            reconfigured to follow it\n"
         "    [--view-token=<64hex|@file>] same, for the READ-ONLY token that unlocks\n"
         "                            GET /stats and nothing else (the status page)\n"
+        "    [--allow-missing-params] allow a .job missing lasieve4 bounds/lambda\n"
+        "                            (e.g. a GPU-only campaign; lasieve4 will fail)\n"
         "    [--jobdir=<dir>]        default current dir\n");
+}
+
+/* Reject a .job missing a sieving parameter gnfs-lasieve4 requires.
+ *
+ * A live campaign was distributed without rlambda/alambda: cuda-sieve does not
+ * use lambda so the GPUs worked, but every lasieve4 workunit died with "Please
+ * set all bounds to reasonable values!". The SHA is the job's identity, so it
+ * has to be caught before init hashes the file. Each key must be present with
+ * a positive numeric value. */
+static int job_has_siever_params(const char *path)
+{
+    static const char *keys[] = { "rlim", "alim", "lpbr", "lpba",
+                                  "mfbr", "mfba", "rlambda", "alambda" };
+    enum { NK = sizeof(keys) / sizeof(keys[0]) };
+    int seen[NK] = {0};
+    FILE *f = fopen(path, "rb");
+    if (!f) return 1;                    /* other code reports open failures */
+    char *line = NULL;
+    size_t cap = 0;
+    while (getline(&line, &cap, f) > 0) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        for (int i = 0; i < NK; i++) {
+            size_t kl = strlen(keys[i]);
+            if (strncmp(p, keys[i], kl) != 0 || p[kl] != ':') continue;
+            char *end;
+            double v = strtod(p + kl + 1, &end);
+            if (end != p + kl + 1 && v > 0) seen[i] = 1;
+        }
+    }
+    free(line);
+    fclose(f);
+    int missing = 0;
+    for (int i = 0; i < NK; i++) if (!seen[i]) missing++;
+    if (missing) {
+        fprintf(stderr, "init: %s is missing or has a non-positive value for:", path);
+        for (int i = 0; i < NK; i++) if (!seen[i]) fprintf(stderr, " %s", keys[i]);
+        fprintf(stderr,
+            "\n  gnfs-lasieve4 aborts with \"Please set all bounds to reasonable\n"
+            "  values!\" without them (cuda-sieve would not notice). The .job's SHA\n"
+            "  becomes the job's identity, so add them before init (or pass\n"
+            "  --allow-missing-params for a GPU-only campaign).\n");
+        return 0;
+    }
+    return 1;
 }
 
 /* Reject a .job carrying bytes cuda-sieve cannot parse, before its SHA becomes
@@ -429,6 +476,7 @@ static int cmd_init(int argc, char **argv)
     }
     const char *lease_order = flag(argc, argv, "--lease-order");
     const char *jobdir      = flag(argc, argv, "--jobdir");
+    int allow_missing_params = (flag(argc, argv, "--allow-missing-params") != NULL);
 
     if (!job_path || !siever || !qmin_s || !qmax_s || !qrange_s) {
         usage_init();
@@ -495,7 +543,8 @@ static int cmd_init(int argc, char **argv)
 
     /* Check the bytes BEFORE hashing: once the SHA is taken it is the job's
      * identity and the file can no longer be corrected. */
-    if (!job_bytes_are_clean(job_path)) {
+    if (!job_bytes_are_clean(job_path) ||
+        (!allow_missing_params && !job_has_siever_params(job_path))) {
         free(files_dir); free(rels_dir); return 2;
     }
 
